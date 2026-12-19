@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob:; style-src 'self' blob:; connect-src https://api.github.com; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f4f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="StockPilot">
+<title>StockPilot</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="loader.css">
+</head>
+<body>
+<main id="loader">
+  <h1>StockPilot</h1>
+  <p id="message" role="status">Startar …</p>
+  <form id="setup" hidden autocomplete="off">
+    <label for="repo">Repo, som ägare/repo</label>
+    <input id="repo" name="repo" type="text" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+    <label for="token">Åtkomstnyckel</label>
+    <input id="token" name="token" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+    <button type="submit">Pröva och spara</button>
+    <p class="fine">Nyckeln är en finkornig åtkomstnyckel från GitHub som bara gäller det repot. Rätten Contents läs
+      låter sidan hämta appen och resultatfilerna. Rätten Actions läs och skriv behövs först när appen ska starta en
+      kvittering. Nyckeln kan inte ändra kod.</p>
+    <p class="fine">Nyckeln sparas bara i den här telefonen och skickas bara till api.github.com. Den visas aldrig
+      igen. Sidan själv innehåller ingen data.</p>
+  </form>
+  <button id="retry" type="button" hidden>Försök igen</button>
+  <button id="rekey" type="button" hidden>Byt nyckel</button>
+</main>
+<div id="app" hidden></div>
+<script src="loader.js"></script>
+</body>
+</html>
