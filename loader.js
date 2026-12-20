@@ -1,6 +1,7 @@
 // Startsidan för StockPilot. Den enda publika delen: frågar efter repo och nyckel en gång,
 // hämtar appens filer ur mappen app/ i det privata repot genom GitHubs API, sparar dem i
-// telefonen och startar dem. Innehåller ingen appkod och ingen data.
+// telefonen och startar dem. Innehåller ingen appkod och ingen data. Appen får också starta
+// en workflow på main och läsa körningar genom startsidan, så att den aldrig rör nyckeln.
 (() => {
   'use strict';
 
@@ -10,11 +11,20 @@
   const APP_CACHE = 'sp-app';
   const DATA_CACHE = 'sp-data';
   const WAIT_MS = 1200; // så länge väntar starten på GitHub när en sparad version finns
-  const LOADER_VERSION = 1;
+  const LOADER_VERSION = 2;
   const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
   const TOKEN = /^[\x21-\x7e]{20,}$/;
   const APP_FILE = /^[A-Za-z0-9_.-]+\.(js|css)$/;
   const DATA_PATH = /^v[0-9]+(\/[a-z0-9_-]+)+\.json$/;
+  // Det appen får be om utöver datan: starta en workflow, och läsa körningar, jobb och anteckningar.
+  // Det enda appen får starta: Kvittering, med ett av de här kommandona för ett bolag. Ett nytt
+  // kommando kräver en ny startsida, så att ett fel i appen aldrig kan starta något annat.
+  const WORKFLOW = 'manual.yml';
+  const COMMANDS = ['ack accepted', 'ack rejected', 'ack deferred', 'case approve', 'case reject', 'case generate'];
+  const INPUTS = ['kommando', 'ins_id', 'note', 'villkor'];
+  const INS_ID = /^[1-9][0-9]*$/;
+  const ACTIONS_PATH = /^(actions\/(runs|jobs|workflows)(\/[A-Za-z0-9_-]+(\.yml)?)*|check-runs\/[0-9]+\/annotations)(\?[A-Za-z0-9_=&-]*)?$/;
+  const NOTE_MAX = 8000; // tecken i anteckningen om ett pågående svar
   const TEXTS = {
     auth: 'GitHub godtar inte nyckeln. Den kan vara felskriven, ha gått ut eller sakna rätt att läsa repot. Lägg in en ny.',
     missing: 'Nyckeln når inte repot, eller så finns inga resultatfiler där än. Kontrollera repots namn och att nyckeln gäller just det repot.',
@@ -37,7 +47,7 @@
 
   // Tar bort appen och all sparad data ur telefonen. Nyckeln tas bort av den som anropar.
   async function wipe() {
-    ['sp.app', 'sp.good', 'sp.bad', 'sp.keyExpires'].forEach((name) => store.removeItem(name));
+    ['sp.app', 'sp.good', 'sp.bad', 'sp.keyExpires', 'sp.note'].forEach((name) => store.removeItem(name));
     await Promise.all([APP_CACHE, DATA_CACHE].map((name) => caches.delete(name)));
   }
 
@@ -57,16 +67,24 @@
   }
 
   // Ett anrop till GitHub. Nyckeln står bara i huvudet Authorization, aldrig i adressen.
-  async function github(path, { raw = false, etag = null, as = null } = {}) {
+  // Med `body` skickas anropet som POST. `actions` är anropen appen ber om: där betyder ett nej
+  // att nyckeln saknar en rätt, inte att den är ogiltig, och skärmen för nyckeln visas inte.
+  async function github(path, { raw = false, etag = null, as = null, body = null, actions = false } = {}) {
     const who = as || load('sp.settings');
+    if (!who) throw fail('auth');
     const headers = {
       Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
       Authorization: `Bearer ${who.token}`,
     };
     if (etag) headers['If-None-Match'] = etag;
+    const init = { headers, cache: 'no-store', credentials: 'omit' };
+    if (body) {
+      headers['Content-Type'] = 'application/json';
+      Object.assign(init, { method: 'POST', body: JSON.stringify(body) });
+    }
     let response;
     try {
-      response = await fetch(`${API}/repos/${who.repo}/${path}`, { headers, cache: 'no-store', credentials: 'omit' });
+      response = await fetch(`${API}/repos/${who.repo}/${path}`, init);
     } catch {
       throw fail('offline');
     }
@@ -76,12 +94,17 @@
     const limited = response.status === 429 || (response.status === 403
       && (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')));
     if (limited) throw fail('limit');
+    if (actions && response.status === 403) throw fail('forbidden');
     if (response.status === 401 || response.status === 403) {
       $('token').value = '';
       if (!as) showSetup(TEXTS.auth);
       throw fail('auth');
     }
-    throw fail(response.status === 404 ? 'missing' : 'other');
+    if (actions && response.status === 422) {
+      const answer = await response.json().catch(() => null);
+      throw Object.assign(fail('invalid'), { detail: String((answer && answer.message) || '').slice(0, 300) });
+    }
+    throw Object.assign(fail(response.status === 404 ? 'missing' : 'other'), { status: response.status });
   }
 
   const appKey = (file) => `./_app/${file.sha}/${file.name}`;
@@ -151,6 +174,38 @@
     return { data, fetchedAt, changed: !unchanged };
   }
 
+  // Startar en workflow på main med fälten ifyllda. Svarar med det GitHub säger om körningen,
+  // eller null när GitHub tog emot starten utan att säga vilken körning det blev.
+  async function dispatchWorkflow(workflow, inputs) {
+    const given = inputs || {};
+    const fields = Object.entries(given);
+    const sound = workflow === WORKFLOW && fields.every(([name, value]) => INPUTS.includes(name) && typeof value === 'string')
+      && COMMANDS.includes(given.kommando) && INS_ID.test(given.ins_id);
+    if (!sound) throw Object.assign(fail('invalid'), { detail: 'startsidan startar bara Kvittering med ett känt kommando för ett bolag' });
+    const response = await github(`actions/workflows/${workflow}/dispatches`, {
+      actions: true, body: { ref: 'main', inputs: Object.fromEntries(fields), return_run_details: true },
+    });
+    return response.status === 204 ? null : response.json().catch(() => null);
+  }
+
+  // Läser körningar, jobb och anteckningar. Inget annat i repot går att läsa den här vägen.
+  async function readActions(path) {
+    if (typeof path !== 'string' || !ACTIONS_PATH.test(path)) throw fail('other');
+    return (await github(path, { actions: true })).json();
+  }
+
+  // En kort anteckning som appen lämnar till nästa gång den öppnas: svaret som pågår.
+  function readNote() {
+    return store.getItem('sp.note');
+  }
+
+  function writeNote(text) {
+    if (gone) return;
+    if (text === null || text === undefined) store.removeItem('sp.note');
+    else if (typeof text === 'string' && text.length <= NOTE_MAX) store.setItem('sp.note', text);
+    else throw fail('other');
+  }
+
   async function forget() {
     gone = true;
     store.removeItem('sp.settings');
@@ -203,6 +258,8 @@
       keyExpires: () => store.getItem('sp.keyExpires'),
       read: readData,
       fetch: fetchData,
+      actions: Object.freeze({ dispatch: dispatchWorkflow, get: readActions }),
+      note: Object.freeze({ read: readNote, write: writeNote }),
       // Appen säger till när den har ritat sin första vy. Då räknas versionen som fungerande.
       ready: () => {
         works = true;
