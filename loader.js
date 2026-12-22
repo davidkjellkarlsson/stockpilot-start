@@ -1,7 +1,8 @@
 // Startsidan för StockPilot. Den enda publika delen: frågar efter repo och nyckel en gång,
 // hämtar appens filer ur mappen app/ i det privata repot genom GitHubs API, sparar dem i
 // telefonen och startar dem. Innehåller ingen appkod och ingen data. Appen får också starta
-// en workflow på main och läsa körningar genom startsidan, så att den aldrig rör nyckeln.
+// två workflows på main (Kvittering och Anteckna) och läsa körningar genom startsidan, så att
+// den aldrig rör nyckeln.
 (() => {
   'use strict';
 
@@ -11,20 +12,25 @@
   const APP_CACHE = 'sp-app';
   const DATA_CACHE = 'sp-data';
   const WAIT_MS = 1200; // så länge väntar starten på GitHub när en sparad version finns
-  const LOADER_VERSION = 2;
+  const LOADER_VERSION = 4;
   const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
   const TOKEN = /^[\x21-\x7e]{20,}$/;
   const APP_FILE = /^[A-Za-z0-9_.-]+\.(js|css)$/;
   const DATA_PATH = /^v[0-9]+(\/[a-z0-9_-]+)+\.json$/;
   // Det appen får be om utöver datan: starta en workflow, och läsa körningar, jobb och anteckningar.
-  // Det enda appen får starta: Kvittering, med ett av de här kommandona för ett bolag. Ett nytt
-  // kommando kräver en ny startsida, så att ett fel i appen aldrig kan starta något annat.
+  // Det enda appen får starta: Kvittering, med ett av de här kommandona för ett bolag, och
+  // Anteckna, med ett av de här slagen av beslut för ett bolag. Ett nytt kommando eller slag
+  // kräver en ny startsida, så att ett fel i appen aldrig kan starta något annat.
   const WORKFLOW = 'manual.yml';
-  const COMMANDS = ['ack accepted', 'ack rejected', 'ack deferred', 'case approve', 'case reject', 'case generate'];
-  const INPUTS = ['kommando', 'ins_id', 'note', 'villkor'];
+  const COMMANDS = ['ack accepted', 'ack rejected', 'ack deferred', 'watch answer', 'case approve', 'case reject', 'case generate'];
+  const INPUTS = ['kommando', 'ins_id', 'note', 'villkor', 'kurs', 'punkt', 'svar', 'datum'];
+  const NOTE_WORKFLOW = 'anteckna.yml';
+  const NOTE_KINDS = ['follow', 'unfollow', 'dismiss', 'wait'];
+  const NOTE_INPUTS = ['kind', 'ins_id', 'reason', 'note', 'until', 'price_level', 'currency', 'basis_date', 'at'];
   const INS_ID = /^[1-9][0-9]*$/;
   const ACTIONS_PATH = /^(actions\/(runs|jobs|workflows)(\/[A-Za-z0-9_-]+(\.yml)?)*|check-runs\/[0-9]+\/annotations)(\?[A-Za-z0-9_=&-]*)?$/;
   const NOTE_MAX = 8000; // tecken i anteckningen om ett pågående svar
+  const MEMO_MAX = 20000; // tecken i minnet om besluten om uppmärksamhet
   const TEXTS = {
     auth: 'GitHub godtar inte nyckeln. Den kan vara felskriven, ha gått ut eller sakna rätt att läsa repot. Lägg in en ny.',
     missing: 'Nyckeln når inte repot, eller så finns inga resultatfiler där än. Kontrollera repots namn och att nyckeln gäller just det repot.',
@@ -47,7 +53,7 @@
 
   // Tar bort appen och all sparad data ur telefonen. Nyckeln tas bort av den som anropar.
   async function wipe() {
-    ['sp.app', 'sp.good', 'sp.bad', 'sp.keyExpires', 'sp.note'].forEach((name) => store.removeItem(name));
+    ['sp.app', 'sp.good', 'sp.bad', 'sp.keyExpires', 'sp.note', 'sp.memo'].forEach((name) => store.removeItem(name));
     await Promise.all([APP_CACHE, DATA_CACHE].map((name) => caches.delete(name)));
   }
 
@@ -179,9 +185,12 @@
   async function dispatchWorkflow(workflow, inputs) {
     const given = inputs || {};
     const fields = Object.entries(given);
-    const sound = workflow === WORKFLOW && fields.every(([name, value]) => INPUTS.includes(name) && typeof value === 'string')
-      && COMMANDS.includes(given.kommando) && INS_ID.test(given.ins_id);
-    if (!sound) throw Object.assign(fail('invalid'), { detail: 'startsidan startar bara Kvittering med ett känt kommando för ett bolag' });
+    const texts = (allowed) => fields.every(([name, value]) => allowed.includes(name) && typeof value === 'string');
+    const sound = (workflow === WORKFLOW && texts(INPUTS) && COMMANDS.includes(given.kommando) && INS_ID.test(given.ins_id))
+      || (workflow === NOTE_WORKFLOW && texts(NOTE_INPUTS) && NOTE_KINDS.includes(given.kind) && INS_ID.test(given.ins_id));
+    if (!sound) {
+      throw Object.assign(fail('invalid'), { detail: 'startsidan startar bara Kvittering med ett känt kommando och Anteckna med ett känt beslut, för ett bolag' });
+    }
     const response = await github(`actions/workflows/${workflow}/dispatches`, {
       actions: true, body: { ref: 'main', inputs: Object.fromEntries(fields), return_run_details: true },
     });
@@ -203,6 +212,18 @@
     if (gone) return;
     if (text === null || text === undefined) store.removeItem('sp.note');
     else if (typeof text === 'string' && text.length <= NOTE_MAX) store.setItem('sp.note', text);
+    else throw fail('other');
+  }
+
+  // Appens minne om besluten om uppmärksamhet: kön, det som är sparat och vad som redan har visats.
+  function readMemo() {
+    return store.getItem('sp.memo');
+  }
+
+  function writeMemo(text) {
+    if (gone) return;
+    if (text === null || text === undefined) store.removeItem('sp.memo');
+    else if (typeof text === 'string' && text.length <= MEMO_MAX) store.setItem('sp.memo', text);
     else throw fail('other');
   }
 
@@ -260,6 +281,7 @@
       fetch: fetchData,
       actions: Object.freeze({ dispatch: dispatchWorkflow, get: readActions }),
       note: Object.freeze({ read: readNote, write: writeNote }),
+      memo: Object.freeze({ read: readMemo, write: writeMemo }),
       // Appen säger till när den har ritat sin första vy. Då räknas versionen som fungerande.
       ready: () => {
         works = true;
